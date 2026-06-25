@@ -1,7 +1,7 @@
 {
   "name": "pr-user-dashboard",
   "version": "1.0.0",
-  "description": "Procurement Resource User Dashboard API (Fastify + TypeScript). Isolated service that reuses the main project's Sequelize models read-only.",
+  "description": "Procurement Resource User Dashboard API (Fastify + TypeScript). Isolated service that consumes the shared pr-models package.",
   "main": "src/server.ts",
   "scripts": {
     "dev": "tsx watch src/server.ts",
@@ -13,6 +13,9 @@
     "dotenv": "^16.4.5",
     "fastify": "^5.2.1",
     "ioredis": "^5.4.1",
+    "pr-models": "file:packages/pr-models",
+    "sequelize": "^6.37.7",
+    "tedious": "^18.6.1",
     "zod": "^3.24.1"
   },
   "devDependencies": {
