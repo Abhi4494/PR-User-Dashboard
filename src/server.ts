@@ -1,8 +1,14 @@
 import Fastify from "fastify";
+import type { FastifyError } from "fastify";
 import jwt from "@fastify/jwt";
 import { ZodError } from "zod";
 import { registerAuthRoutes } from "./routes/auth";
 import { registerUserDashboardRoutes } from "./routes/userDashboard";
+import { registerMasterRoutes } from "./routes/master";
+
+// Bump this when introducing breaking API changes; routes mount under /api/<version>.
+const API_VERSION = process.env.API_VERSION || "v1";
+const API_PREFIX = `/api/${API_VERSION}`;
 
 const app = Fastify({ logger: true });
 
@@ -12,7 +18,8 @@ app.setErrorHandler((err, req, reply) => {
     return reply.code(400).send({ message: "Validation failed", errors: err.flatten() });
   }
   req.log.error(err);
-  return reply.code(err.statusCode || 500).send({ message: err.message || "Internal Server Error" });
+  const e = err as FastifyError;
+  return reply.code(e.statusCode || 500).send({ message: e.message || "Internal Server Error" });
 });
 
 // JWT
@@ -27,12 +34,18 @@ app.decorate("authenticate", async function (req, reply) {
   }
 });
 
-// public
-app.get("/health", async () => ({ ok: true, service: "PRUserDashboard" }));
+// public, unversioned health check
+app.get("/health", async () => ({ ok: true, service: "PRUserDashboard", apiVersion: API_VERSION }));
 
-// routes
-registerAuthRoutes(app);
-registerUserDashboardRoutes(app);
+// versioned routes — everything mounts under /api/<version>
+app.register(
+  async (api) => {
+    registerAuthRoutes(api);
+    registerUserDashboardRoutes(api);
+    registerMasterRoutes(api);
+  },
+  { prefix: API_PREFIX }
+);
 
 const PORT = Number(process.env.DASHBOARD_PORT || 4000);
 
