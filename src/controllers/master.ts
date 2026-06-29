@@ -105,6 +105,7 @@ export async function listProducts(req: FastifyRequest, reply: FastifyReply) {
   const { count, rows } = await db.Products.findAndCountAll({
     where,
     attributes: ["ProductID", "Name"],
+    include: withCategoryName(),
     order: [["Name", "ASC"]],
     limit: pageSize,
     offset: (page - 1) * pageSize,
@@ -119,6 +120,12 @@ export async function listProducts(req: FastifyRequest, reply: FastifyReply) {
     data: rows,
   });
 }
+
+// Include the parent category's name on each product (via the CategoryID
+// association). Fresh array per call so Sequelize never mutates a shared one.
+const withCategoryName = () => [
+  { model: db.Categories, as: "category", attributes: ["CategoryName"] },
+];
 
 // Build the product WHERE for a search term (Name/Url match + active/valid).
 function productSearchWhere(q: string): Record<string | symbol, unknown> {
@@ -173,9 +180,11 @@ export async function globalSearch(req: FastifyRequest, reply: FastifyReply) {
     db.Products.findAll({
       where,
       attributes: ["ProductID", "Name", "Url", "CategoryID", "SubCategoryID"],
+      include: withCategoryName(),
       order: [["Name", "ASC"]],
       limit,
       raw: true,
+      nest: true,
     }),
     subcategoriesForProducts(where),
   ]);
@@ -200,9 +209,11 @@ export async function scopedSearch(req: FastifyRequest, reply: FastifyReply) {
     const products = await db.Products.findAll({
       where: { ...base, SubCategoryID: id },
       attributes: ["ProductID", "Name", "Url", "CategoryID", "SubCategoryID"],
+      include: withCategoryName(),
       order: [["Name", "ASC"]],
       limit,
       raw: true,
+      nest: true,
     });
     return reply.send({
       message: "Search results retrieved successfully",
@@ -220,9 +231,11 @@ export async function scopedSearch(req: FastifyRequest, reply: FastifyReply) {
     db.Products.findAll({
       where,
       attributes: ["ProductID", "Name", "Url", "CategoryID", "SubCategoryID"],
+      include: withCategoryName(),
       order: [["Name", "ASC"]],
       limit,
       raw: true,
+      nest: true,
     }),
     subcategoriesForProducts(where),
   ]);
