@@ -1,0 +1,14 @@
+{
+  "name": "pr-models",
+  "version": "1.2.0",
+  "description": "Shared Sequelize models for the Procurement Resource platform. Connection-agnostic factory: the consuming project supplies the Sequelize instance.",
+  "main": "index.js",
+  "scripts": {
+    "check": "node -c index.js",
+    "sync": "node scripts/sync.js"
+  },
+  "peerDependencies": {
+    "sequelize": "^6.37.7"
+  },
+  "license": "ISC"
+}
