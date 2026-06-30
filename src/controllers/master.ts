@@ -304,6 +304,42 @@ const PRICE_TREND_RANGES = {
   All: null,
 } as const;
 
+// One row per distinct Date for a product+location in `table` (a date can have
+// several entries — keep the most recent one by PriceIndexId), oldest -> newest.
+// `dateFilter` is the pre-built window clause; both the actual and forecast
+// tables share the same shape, so the same query serves both. `table` comes from
+// a fixed whitelist below (never user input), so interpolating it is safe.
+function fetchDedupedSeries(
+  table: "PriceIndexes" | "ForecastPriceIndexes",
+  productId: number,
+  locationId: number,
+  dateFilter: string,
+  monthsBack: number
+) {
+  return sequelize.query<{ Date: string; NewPrice: number | null }>(
+    `SELECT [Date], [NewPrice]
+       FROM (
+         SELECT [Date], [NewPrice],
+                ROW_NUMBER() OVER (
+                  PARTITION BY [Date]
+                  ORDER BY [PriceIndexId] DESC
+                ) AS rn
+           FROM [${table}]
+          WHERE [ProductID] = :productId
+            AND [LocationID] = :locationId
+            AND [IsValid] = 1
+            AND [Date] IS NOT NULL
+            ${dateFilter}
+       ) t
+      WHERE t.rn = 1
+      ORDER BY [Date] ASC`,
+    {
+      replacements: { productId, locationId, monthsBack },
+      type: QueryTypes.SELECT,
+    }
+  );
+}
+
 // GET /master/product/price-trend — PriceIndexes time series for a product at a
 // location. locationId is optional: when omitted we pick the product's location
 // with the most recent price data. The range selects the time window (measured
@@ -359,30 +395,13 @@ export async function getPriceTrend(req: FastifyRequest, reply: FastifyReply) {
             WHERE [ProductID] = :productId AND [LocationID] = :locationId AND [IsValid] = 1
          ))`;
 
-  // One row per distinct Date in the window (a date can have several entries —
-  // keep the most recent one, by PriceIndexId), oldest -> newest.
-  const rows = await sequelize.query<{ Date: string; NewPrice: number | null }>(
-    `SELECT [Date], [NewPrice]
-       FROM (
-         SELECT [Date], [NewPrice],
-                ROW_NUMBER() OVER (
-                  PARTITION BY [Date]
-                  ORDER BY [PriceIndexId] DESC
-                ) AS rn
-           FROM [PriceIndexes]
-          WHERE [ProductID] = :productId
-            AND [LocationID] = :locationId
-            AND [IsValid] = 1
-            AND [Date] IS NOT NULL
-            ${dateFilter}
-       ) t
-      WHERE t.rn = 1
-      ORDER BY [Date] ASC`,
-    {
-      replacements: { productId, locationId: resolvedLocationId, monthsBack: months === null ? 0 : -months },
-      type: QueryTypes.SELECT,
-    }
-  );
+  // Actual + forecast series, same dedupe-per-date logic and window (the window
+  // is anchored to the actual table's latest date for both, so they line up).
+  const monthsBack = months === null ? 0 : -months;
+  const [rows, forecastRows] = await Promise.all([
+    fetchDedupedSeries("PriceIndexes", productId, resolvedLocationId, dateFilter, monthsBack),
+    fetchDedupedSeries("ForecastPriceIndexes", productId, resolvedLocationId, dateFilter, monthsBack),
+  ]);
 
   // Country name for the resolved location + the product<->location mapping rows
   // (grade / LocationData like "Spot, (32% Lye)"). A product+location can map to
@@ -415,6 +434,13 @@ export async function getPriceTrend(req: FastifyRequest, reply: FastifyReply) {
     )
     .map((u) => ({ ...u, is_select: u.UnitId === productData.UnitId }));
 
+  const toPoint = (r: { Date: string; NewPrice: number | null }) => ({
+    date: formatTrendDate(r.Date),
+    price: r.NewPrice === null ? null : Number(r.NewPrice),
+  });
+  const priceTrendData = rows.map(toPoint);
+  const forecastData = forecastRows.map(toPoint);
+
   return reply.send({
     message: "Price trend retrieved successfully",
     productData,
@@ -424,9 +450,7 @@ export async function getPriceTrend(req: FastifyRequest, reply: FastifyReply) {
     units: unitList,
     range,
     count: rows.length,
-    data: rows.map((r) => ({
-      date: formatTrendDate(r.Date),
-      price: r.NewPrice === null ? null : Number(r.NewPrice),
-    })),
+    forecastCount: forecastRows.length,
+    data: { historical: priceTrendData, forecast: forecastData },
   });
 }
