@@ -1,12 +1,15 @@
 import type { FastifyRequest, FastifyReply } from "fastify";
-import { Op, fn, col } from "sequelize";
+import { Op, fn, col, QueryTypes } from "sequelize";
 import db from "../lib/models";
+import { sequelize } from "../lib/db";
 import {
   MasterListQuery,
   SubcategoryListQuery,
   ProductListQuery,
   GlobalSearchQuery,
   ScopedSearchQuery,
+  ProductLocationQuery,
+  PriceTrendQuery,
 } from "../schemas/userDashboard";
 import { parseStrict } from "../lib/validate";
 
@@ -247,5 +250,183 @@ export async function scopedSearch(req: FastifyRequest, reply: FastifyReply) {
     type,
     subcategories,
     products,
+  });
+}
+
+
+// POST /master/product/location — the countries a product is mapped to (via
+// ProductLocationMappings). Single round-trip: the mapped LocationIds are
+// resolved with a sub-select so the DB does the join instead of a second query.
+export async function listProductLocations(req: FastifyRequest, reply: FastifyReply) {
+  const { productId } = parseStrict(ProductLocationQuery, req.query);
+
+  const locations = await db.Countries.findAll({
+    where: {
+      // productId is validated to a positive integer above, so interpolating it
+      // into the sub-select is injection-safe.
+      CountryID: {
+        [Op.in]: sequelize.literal(
+          `(SELECT LocationId FROM ProductLocationMappings WHERE ProductId = ${productId})`
+        ),
+      },
+    },
+    attributes: ["CountryID", "CountryName"],
+    order: [["CountryName", "ASC"]],
+    raw: true,
+  });
+
+  return reply.send({
+    message: "Product locations retrieved successfully",
+    data: locations,
+  });
+}
+
+const MONTH_NAMES = [
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+// Format a DATEONLY value (string "YYYY-MM-DD" or Date) as "15 May 2025".
+// Parsed by parts to avoid timezone shifting a date-only value across a day.
+function formatTrendDate(value: string | Date): string {
+  const iso = value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+  const [year, month, day] = iso.split("-");
+  return `${Number(day)} ${MONTH_NAMES[Number(month) - 1]} ${year}`;
+}
+
+// Range -> time window in months (null = no lower bound, i.e. all history).
+const PRICE_TREND_RANGES = {
+  "3M": 3,
+  "6M": 6,
+  "1Y": 12,
+  "3Y": 36,
+  "5Y": 60,
+  All: null,
+} as const;
+
+// GET /master/product/price-trend — PriceIndexes time series for a product at a
+// location. locationId is optional: when omitted we pick the product's location
+// with the most recent price data. The range selects the time window (measured
+// back from the latest available data point); every price row in that window is
+// returned, ordered oldest -> newest.
+export async function getPriceTrend(req: FastifyRequest, reply: FastifyReply) {
+  const { productId, locationId, range } = parseStrict(PriceTrendQuery, req.query);
+  const months = PRICE_TREND_RANGES[range];
+
+  const productData = await db.Products.findOne({
+    where: { ProductID: productId, IsActive: true, IsValid: 1 },
+    attributes: ["ProductID", "Name","UnitId"],
+    raw: true,
+  });
+
+  if (!productData) {
+    return reply.code(404).send({ message: `Product ${productId} not found` });
+  }
+
+  // Resolve the location when the caller didn't pin one: the product's location
+  // whose price data is the most recent (guarantees the series isn't empty).
+  let resolvedLocationId = locationId;
+  if (resolvedLocationId === undefined) {
+    const [picked] = await sequelize.query<{ LocationID: number }>(
+      `SELECT TOP 1 [LocationID]
+         FROM [PriceIndexes]
+        WHERE [ProductID] = :productId AND [IsValid] = 1 AND [LocationID] IS NOT NULL
+        GROUP BY [LocationID]
+        ORDER BY MAX([Date]) DESC`,
+      { replacements: { productId }, type: QueryTypes.SELECT }
+    );
+    if (!picked) {
+      return reply.send({
+        message: "Price trend retrieved successfully  12",
+        productId,
+        location: null,
+        range,
+        count: 0,
+        data: [],
+      });
+    }
+    resolvedLocationId = picked.LocationID;
+  }
+
+  // Lower bound = latest data point for this product+location minus the window.
+  // Note: the bind carries the negative value (`:monthsBack`) rather than writing
+  // `-:months` — Sequelize won't substitute a placeholder sitting right after `-`.
+  const dateFilter =
+    months === null
+      ? ""
+      : `AND [Date] >= DATEADD(month, :monthsBack, (
+           SELECT MAX([Date]) FROM [PriceIndexes]
+            WHERE [ProductID] = :productId AND [LocationID] = :locationId AND [IsValid] = 1
+         ))`;
+
+  // One row per distinct Date in the window (a date can have several entries —
+  // keep the most recent one, by PriceIndexId), oldest -> newest.
+  const rows = await sequelize.query<{ Date: string; NewPrice: number | null }>(
+    `SELECT [Date], [NewPrice]
+       FROM (
+         SELECT [Date], [NewPrice],
+                ROW_NUMBER() OVER (
+                  PARTITION BY [Date]
+                  ORDER BY [PriceIndexId] DESC
+                ) AS rn
+           FROM [PriceIndexes]
+          WHERE [ProductID] = :productId
+            AND [LocationID] = :locationId
+            AND [IsValid] = 1
+            AND [Date] IS NOT NULL
+            ${dateFilter}
+       ) t
+      WHERE t.rn = 1
+      ORDER BY [Date] ASC`,
+    {
+      replacements: { productId, locationId: resolvedLocationId, monthsBack: months === null ? 0 : -months },
+      type: QueryTypes.SELECT,
+    }
+  );
+
+  // Country name for the resolved location + the product<->location mapping rows
+  // (grade / LocationData like "Spot, (32% Lye)"). A product+location can map to
+  // several grades, so this is an array.
+  const [location, mappings,units] = await Promise.all([
+    db.Countries.findByPk(resolvedLocationId, {
+      attributes: ["CountryID", "CountryName","CountryShortName"],
+      raw: true,
+    }) as Promise<{ CountryID: number; CountryName: string } | null>,
+    db.ProductLocationMappings.findAll({
+      where: { ProductId: productId, LocationId: resolvedLocationId },
+      attributes: ["ProductLocationMappingId", "LocationId", "LocationData"],
+      raw: true,
+    }),
+    // Parent unit (the product's own UnitId) + its child units, in one array.
+    db.Units.findAll({
+      where: {
+        [Op.or]: [{ UnitId: productData.UnitId }, { ParentUnitId: productData.UnitId }],
+      },
+      attributes: ["UnitId", "Name",],
+      raw: true,
+    }) as Promise<Array<{ UnitId: number; Name: string; }>>,
+  ]);
+
+  // Parent first (its UnitId equals the product's UnitId), then the children.
+  // is_select flags the product's own unit (the parent) in the list.
+  const unitList = units
+    .sort((a, b) =>
+      a.UnitId === productData.UnitId ? -1 : b.UnitId === productData.UnitId ? 1 : 0
+    )
+    .map((u) => ({ ...u, is_select: u.UnitId === productData.UnitId }));
+
+  return reply.send({
+    message: "Price trend retrieved successfully",
+    productData,
+    // productId,
+    location,
+    Incoterm:mappings,
+    units: unitList,
+    range,
+    count: rows.length,
+    data: rows.map((r) => ({
+      date: formatTrendDate(r.Date),
+      price: r.NewPrice === null ? null : Number(r.NewPrice),
+    })),
   });
 }

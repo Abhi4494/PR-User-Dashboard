@@ -83,6 +83,42 @@ export const ProductListQuery = MasterListQuery.extend({
 });
 export type ProductListQuery = z.infer<typeof ProductListQuery>;
 
+// GET /master/product/location query — the product whose mapped locations we want.
+export const ProductLocationQuery = z.object({
+  productId: z.coerce
+    .number({ invalid_type_error: "productId must be a number" })
+    .int("productId must be an integer")
+    .positive("productId must be a positive number"),
+});
+export type ProductLocationQuery = z.infer<typeof ProductLocationQuery>;
+
+// GET /master/product/price-trend query.
+// productId required; locationId optional (falls back to a location that has
+// price data for the product); range selects the time window + granularity.
+export const PriceTrendQuery = z.object({
+  productId: z.coerce
+    .number({ invalid_type_error: "productId must be a number" })
+    .int("productId must be an integer")
+    .positive("productId must be a positive number"),
+  locationId: z
+    .string()
+    .trim()
+    .min(1, "locationId is required")
+    .pipe(
+      z.coerce
+        .number({ invalid_type_error: "locationId must be a number" })
+        .int("locationId must be an integer")
+        .positive("locationId must be a positive number")
+    )
+    .optional(),
+  range: z
+    .enum(["3M", "6M", "1Y", "3Y", "5Y", "All"], {
+      errorMap: () => ({ message: "range must be one of 3M, 6M, 1Y, 3Y, 5Y, All" }),
+    })
+    .default("All"),
+});
+export type PriceTrendQuery = z.infer<typeof PriceTrendQuery>;
+
 export const UserListQuery = z.object({
   search: z.string().trim().min(1).optional(),
   page: z.coerce.number().int().positive().default(1),
